@@ -229,6 +229,33 @@ To find a channel ID in Mattermost: open the channel, click the channel name hea
 
 When the bot is `@mentioned`, the mention is automatically stripped from the message before processing.
 
+### Tag once per thread
+
+Keep channel alerts mention-gated while allowing follow-up questions in a thread:
+
+```yaml
+mattermost:
+  require_mention: true
+  thread_followups: true
+```
+
+`thread_followups` defaults to `false`. When enabled, an authorized user who tags Hermes
+can continue that same thread without another tag. Each user must tag once; another
+person's invitation does not include untagged colleagues. Other threads and new
+top-level messages still require a mention.
+
+Bot-account and incoming-webhook posts cannot open or use this exception, including
+webhooks that post under the inviting user's ID. The channel allowlist and user
+authorization still apply to every reply. Scripts posting with a person's personal
+access token look like that person's messages; use a bot account or webhook for alerts.
+
+For top-level tags, also set `MATTERMOST_REPLY_MODE=thread` as shown above so the
+invitation and follow-ups share conversation history. Mentions inside existing
+threads work in either reply mode. Invitations survive gateway restarts and
+`/new` or `/reset`, which reset conversation history, not the thread's mention policy.
+The most recent 500 user/thread invitations are kept per profile; an evicted invitation
+needs a fresh tag. Restart the gateway after changing this setting.
+
 ## Channel allowlist (`allowed_channels`)
 
 Restrict the bot to a fixed set of Mattermost channels. When set, the bot **only** responds in channels whose ID appears in the list — messages from any other channel are silently ignored, even if the bot is `@mentioned`.

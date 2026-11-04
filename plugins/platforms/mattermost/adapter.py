@@ -20,7 +20,7 @@ from urllib.parse import unquote as _unquote
 from typing import Any, Dict, List, Optional, Tuple
 
 from gateway.config import Platform, PlatformConfig
-from gateway.platforms.helpers import MessageDeduplicator
+from gateway.platforms.helpers import MessageDeduplicator, ThreadParticipationTracker
 from gateway.platforms.helpers import cancel_task
 from gateway.platforms.base import gateway_trust_env, BasePlatformAdapter, SendResult
 from gateway.platforms.event import MessageEvent, MessageType
@@ -123,6 +123,7 @@ class MattermostAdapter(BasePlatformAdapter):
         self._last_post_status: Optional[int] = None  # POST-only, read by the broken-thread-root fallback
         self._last_post_error: str = ""
         self._dedup = MessageDeduplicator()
+        self._thread_participants = ThreadParticipationTracker("mattermost")
 
     # --- HTTP helpers ---
 
@@ -493,7 +494,12 @@ class MattermostAdapter(BasePlatformAdapter):
                 logger.info("Mattermost: WebSocket closed (%s)", kind)
                 break
 
-    def _apply_channel_gating(self, channel_id: str, message_text: str) -> Optional[str]:
+    def _mention_pattern(self) -> re.Pattern:
+        names = (self._bot_username, self._bot_user_id)
+        alternatives = "|".join(re.escape(name) for name in names if name) or r"(?!)"
+        return re.compile(r"(?<![\w@])@(?:" + alternatives + r")(?![\w.-])", re.IGNORECASE)
+
+    def _apply_channel_gating(self, channel_id: str, message_text: str, *, thread_followup: bool = False) -> Optional[str]:
         """Mention-gate a non-DM post; return the cleaned text, or None to ignore it. allowed_channels is a
         whitelist checked first (@mentions elsewhere are ignored); require_mention (default true) is
         bypassed in free_response_channels."""
@@ -505,15 +511,37 @@ class MattermostAdapter(BasePlatformAdapter):
                               ).lower() not in {"false", "0", "no"}
         free_channels = _channel_id_set(
             _extra_or_secret(self.config.extra, "free_response_channels", "MATTERMOST_FREE_RESPONSE_CHANNELS", blank_is_unset=False))
-        mention_patterns = [f"@{self._bot_username}", f"@{self._bot_user_id}"]
-        has_mention = any(pattern.lower() in message_text.lower() for pattern in mention_patterns)
-        if require_mention and channel_id not in free_channels and not has_mention:
+        mention_pattern = self._mention_pattern()
+        has_mention = mention_pattern.search(message_text) is not None
+        if require_mention and channel_id not in free_channels and not has_mention and not thread_followup:
             logger.debug("Mattermost: skipping non-DM message without @mention (channel=%s)", channel_id)
             return None
         if has_mention:  # strip the @mention so the agent sees clean input
-            for pattern in mention_patterns:
-                message_text = re.sub(re.escape(pattern), "", message_text, flags=re.IGNORECASE).strip()
+            message_text = mention_pattern.sub("", message_text).strip()
         return message_text
+
+    async def _gate_channel_post(self, post: dict[str, Any], chat_type: str) -> Optional[str]:
+        """An invitation belongs to one sender/thread, not a model run or the whole channel.
+
+        Gateway authorization still checks every dispatched message. Mattermost stamps
+        automated post props even when a webhook posts under the inviting user's ID.
+        """
+        channel_id, sender_id = post.get("channel_id", ""), post.get("user_id", "")
+        root_id = post.get("root_id") or post.get("id", "")
+        props = post.get("props") or {}
+        automated = any(str(props.get(key, "")).lower() == "true" for key in ("from_bot", "from_webhook"))
+        enabled = str(self.config.extra.get("thread_followups", False)).lower() in {"true", "1", "yes"}
+        eligible = enabled and not automated and bool(channel_id and sender_id and root_id)
+        if eligible:
+            eligible = self._is_sender_authorized(sender_id, chat_type, channel_id, thread_id=root_id) is True
+        key = json.dumps([self._base_url, self._bot_user_id, channel_id, root_id, sender_id])
+        message_text = post.get("message", "")
+        cleaned = self._apply_channel_gating(
+            channel_id, message_text,
+            thread_followup=bool(eligible and post.get("root_id") and key in self._thread_participants))
+        if cleaned is not None and eligible and self._mention_pattern().search(message_text):
+            await self._thread_participants.mark_async(key)
+        return cleaned
 
     async def _download_attachments(self, file_ids: list[str]) -> tuple[list[str], list[str]]:
         """Download attachments now (URLs need auth headers downstream tools lack) → (paths, mime types)."""
@@ -563,7 +591,7 @@ class MattermostAdapter(BasePlatformAdapter):
         channel_id, is_dm = post.get("channel_id", ""), data.get("channel_type", "O") == "D"
         message_text = post.get("message", "")
         if not is_dm:  # DMs need no gating; channels are mention-gated.
-            message_text = self._apply_channel_gating(channel_id, message_text)
+            message_text = await self._gate_channel_post(post, _CHANNEL_TYPE_MAP.get(data.get("channel_type", "O"), "channel"))
             if message_text is None:
                 return
         # Thread support: replies use root_id; in thread mode a top-level channel post is itself a valid root.
@@ -712,7 +740,10 @@ _YAML_BRIDGE = (  # (yaml key, env var, kind) for apply_yaml_bridge; allowed_cha
 def _apply_yaml_config(yaml_cfg: dict, mattermost_cfg: dict) -> dict | None:
     """``apply_yaml_config_fn`` (#24836 / #25443): ``config.yaml`` ``mattermost:`` keys → env vars (env wins;
     skipped under a multiplexed secondary profile) + ``PlatformConfig.extra`` (extra-first readers)."""
-    return _apply_yaml_bridge(mattermost_cfg, _YAML_BRIDGE)
+    extra = _apply_yaml_bridge(mattermost_cfg, _YAML_BRIDGE) or {}
+    if "thread_followups" in mattermost_cfg:
+        extra["thread_followups"] = mattermost_cfg["thread_followups"]
+    return extra or None
 
 
 

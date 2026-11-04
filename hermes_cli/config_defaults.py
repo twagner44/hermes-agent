@@ -1627,9 +1627,9 @@ DEFAULT_CONFIG = {
             "dm_topic_auto_transfer": False,  # /topic mode: root-DM message opens a fresh topic
         },
     },
-
     "mattermost": {
         "require_mention": True,  # require @mention to respond in channels
+        "thread_followups": False,  # tag once per user/thread; use thread reply mode for top-level tags
         "free_response_channels": "",  # comma-separated channel IDs answered without mention
         "allowed_channels": "",  # if set, ONLY respond in these channel IDs (whitelist)
         "channel_prompts": {},  # per-channel ephemeral system prompts
