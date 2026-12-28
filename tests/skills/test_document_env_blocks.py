@@ -12,6 +12,7 @@ import shutil
 import subprocess
 import sys
 import textwrap
+import tomllib
 
 import pytest
 
@@ -62,7 +63,7 @@ def _venv(directory, healthy):
     _script(directory / "bin" / "python", "exit 0\n" if healthy else "exit 1\n")
 
 
-def _sandbox(tmp_path, *, hermes=None, before_stage=""):
+def _sandbox(tmp_path, *, hermes=None, before_stage="", pip_log=None):
     """A HOME and a PATH for one block: ``python`` lacks every library and ``python3 -m venv``
     makes a stub venv. ``before_stage`` runs inside the block's ``$HOME/.cache`` right before it
     creates its private stage, i.e. after its own import check failed."""
@@ -73,8 +74,12 @@ def _sandbox(tmp_path, *, hermes=None, before_stage=""):
     home.mkdir()
     stubs.mkdir()
     _script(stubs / "python", "exit 1\n")
+    interpreter = "#!/bin/sh\n"
+    if pip_log is not None:
+        interpreter += f'printf "%s\\n" "$@" >> {shlex.quote(str(pip_log))}\n'
+    interpreter += "exit 0\n"
     _script(stubs / "python3", textwrap.dedent(f"""\
-        if [ "$1 $2" = "-m venv" ]; then mkdir -p "$3/bin" && printf '#!/bin/sh\\nexit 0\\n' > "$3/bin/python" && chmod +x "$3/bin/python"; exit; fi
+        if [ "$1 $2" = "-m venv" ]; then mkdir -p "$3/bin" && printf %s {shlex.quote(interpreter)} > "$3/bin/python" && chmod +x "$3/bin/python"; exit; fi
         exec {shlex.quote(sys.executable)} "$@"
         """))
     _script(stubs / "mktemp", f"{before_stage}\nexec {shlex.quote(shutil.which('mktemp'))} \"$@\"\n")
@@ -124,3 +129,60 @@ def test_broken_published_env_is_replaced_and_removed(tmp_path, document, venv):
     fresh = os.readlink(cache / venv)
     assert fresh.startswith(f"{venv}.") and fresh != f"{venv}.BROKEN"
     assert sorted(p.name for p in cache.iterdir()) == sorted([venv, fresh])
+
+
+def _versioned_interpreter(path, version):
+    modules = ("docx", "openpyxl", "pptx", "reportlab", "pypdf", "pdfplumber", "pypdfium2")
+    harness = ("import sys, types; "
+               f"sys.modules.update({{name: types.ModuleType(name) for name in {modules!r}}}); "
+               "sys.modules['pypdf'].__version__ = sys.argv[1]; exec(sys.argv[2])")
+    _script(path, f'exec {shlex.quote(sys.executable)} -c {shlex.quote(harness)} {shlex.quote(version)} "$2"\n')
+
+
+@pytest.mark.parametrize("document,venv", BLOCKS[:4])
+@pytest.mark.parametrize("version,healthy", [("6.21.4", False), ("7.2.0", True)])
+def test_cached_environment_rejects_vulnerable_pdf_reader(tmp_path, document, venv, version, healthy):
+    home, env = _sandbox(tmp_path)
+    cache = home / ".cache"
+    published = cache / f"{venv}.CACHED"
+    (published / "bin").mkdir(parents=True)
+    _versioned_interpreter(published / "bin/python", version)
+    (cache / venv).symlink_to(published.name)
+    _run(_setup_block(document, venv), env, home)
+    assert (os.readlink(cache / venv) == published.name) is healthy
+    assert published.exists() is healthy
+
+
+@pytest.mark.parametrize("document,venv", BLOCKS[:2])
+@pytest.mark.parametrize("version,healthy", [("6.21.4", False), ("7.2.0", True)])
+def test_system_interpreter_rejects_vulnerable_pdf_reader(tmp_path, document, venv, version, healthy):
+    home, env = _sandbox(tmp_path)
+    interpreter = Path(env["PATH"].split(os.pathsep)[0]) / "python"
+    _versioned_interpreter(interpreter, version)
+    selected = _run(_setup_block(document, venv) + 'printf "%s" "$PY"\n', env, home)
+    assert (selected == "python") is healthy
+
+
+@pytest.mark.parametrize("document,venv", BLOCKS[:4])
+def test_sandbox_installs_a_patched_pdf_reader(tmp_path, document, venv):
+    log = tmp_path / "interpreter-arguments.txt"
+    home, env = _sandbox(tmp_path, pip_log=log)
+    _run(_setup_block(document, venv), env, home)
+    arguments = log.read_text().splitlines()
+    requirements = [arg for arg in arguments if arg.lower().startswith("pypdf==")]
+    assert len(requirements) == 1
+    manifest = tomllib.loads((REPO / "pyproject.toml").read_text())
+    documents = manifest["project"]["optional-dependencies"]["documents"]
+    declared = next(dependency for dependency in documents if dependency.startswith("pypdf=="))
+    assert requirements[0] == declared
+    version = requirements[0].partition("==")[2]
+    assert tuple(map(int, version.split("."))) >= (7, 2, 0)
+    probe = next(arg for arg in arguments if arg.startswith("import docx"))
+    modules = ("docx", "openpyxl", "pptx", "reportlab", "pypdf", "pdfplumber", "pypdfium2")
+    harness = ("import sys, types; "
+               f"sys.modules.update({{name: types.ModuleType(name) for name in {modules!r}}}); "
+               "sys.modules['pypdf'].__version__ = sys.argv[1]; exec(sys.argv[2])")
+    for installed, accepted in (("6.21.4", False), ("7.1.0", False), ("7.2.0", True), ("8.0.0", True)):
+        result = subprocess.run([sys.executable, "-c", harness, installed, probe],
+                                capture_output=True, text=True, check=False)
+        assert (result.returncode == 0) is accepted, (installed, result.stderr)
