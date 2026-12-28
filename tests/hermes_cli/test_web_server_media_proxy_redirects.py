@@ -148,3 +148,24 @@ async def test_proxy_requests_identity_and_skips_encoded_body(monkeypatch):
     assert exc.value.status_code == 502
     assert encodings == ["identity"]
     assert not response.is_stream_consumed
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("url", [
+    "http://169.254.169.254/latest/x.png",
+    "https://fal.run.attacker.invalid/x.png",
+    "http://fal.run@127.0.0.1/x.png",
+    "ftp://fal.run/x.png",
+])
+async def test_initial_client_target_is_checked_before_any_request(monkeypatch, url):
+    fetched = []
+
+    def handler(request):
+        fetched.append(str(request.url))
+        return _image(request)
+
+    _route_through(monkeypatch, handler)
+    with pytest.raises(HTTPException) as exc:
+        await files._media_proxy_get(url)
+    assert exc.value.status_code == 403
+    assert fetched == []

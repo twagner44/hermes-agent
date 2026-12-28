@@ -667,7 +667,11 @@ async def _media_proxy_get(url: str):
         timeout=_MEDIA_PROXY_TIMEOUT_S, follow_redirects=False, headers={"Accept-Encoding": "identity"}
     ) as client:
         for hop_index in range(_MEDIA_PROXY_MAX_REDIRECTS + 1):
-            async with client.stream("GET", url) as response:
+            # Check the client's parsed target, including hop zero, before any request.
+            target = httpx.URL(url)
+            if target.scheme not in ("http", "https") or not _media_proxy_host_allowed(target.host):
+                raise HTTPException(status_code=403, detail="Image host not allowed")
+            async with client.stream("GET", target) as response:
                 location = response.headers.get("location")
                 if (
                     response.status_code not in _MEDIA_PROXY_REDIRECT_CODES
@@ -676,9 +680,6 @@ async def _media_proxy_get(url: str):
                 ):
                     return await _read_proxy_image(response)
             url = urllib.parse.urljoin(url, location)
-            hop = urllib.parse.urlparse(url)
-            if hop.scheme not in ("http", "https") or not _media_proxy_host_allowed(hop.hostname or ""):
-                raise HTTPException(status_code=403, detail="Image redirect host not allowed")
 
 
 async def _read_proxy_image(response) -> tuple[str, bytearray]:
