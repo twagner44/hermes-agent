@@ -424,7 +424,7 @@ documents-pdf = [
   "pdfplumber==0.11.11",
   "pypdfium2==5.15.2",
 ]
-trace-upload = ["huggingface-hub==1.33.0"]
+trace-upload = ["huggingface-hub==2.4.0"]
 # Cloud memory providers are opt-in PM extras. They stay outside [all]
 # so a quarantined release cannot break fresh installs.
 # Image resize recovery for the vision tools. Pillow is now a CORE dependency
@@ -670,6 +670,8 @@ piper = "(platform_machine != 'ARM64' or sys_platform != 'win32') and (platform_
 no-build-package = ["quickjs-ng"]
 # uv otherwise enables the dev group by default, including in payload builds.
 default-groups = []
+# GHSA-p9cj-vqc4-6qf6: remove this floor when optional consumers require patched releases.
+constraint-dependencies = ["transformers>=5.25.0"]
 # 3.11 is an install bridge for pre-PM updaters, never a runtime, so the lock
 # covers 3.14 only. Without this the lock must resolve every supported version,
 # where extras that only ever coexist on 3.14 (kittentts vs neutts) conflict.
